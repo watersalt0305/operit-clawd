@@ -67,6 +67,8 @@ async function buildSpr() {
     });
     if (arr.length) out[k] = arr;
   }
+  sprSrc = fsOk ? 'fs' : 'inline';
+  sprErr = Object.keys(out).length ? '' : ('no usable sprites (fsOk=' + fsOk + ', names=' + Object.keys(names).length + ')');
   return out;
 }
 
@@ -162,8 +164,16 @@ async function readText(p) {
     return typeof r === 'string' ? r : (r && r.content) || '';
   } catch (e) { return ''; }
 }
+// 写失败不再静默：按路径记下最后一次错误，clawd_status 里能看到
+const writeFails = {};
 async function writeText(p, s) {
-  try { await Tools.Files.write(p, s, false); return true; } catch (e) { return false; }
+  try { await Tools.Files.write(p, s, false); delete writeFails[p]; return true; }
+  catch (e) { writeFails[p] = String(e); return false; }
+}
+function writeFailsStr() {
+  const ks = Object.keys(writeFails);
+  if (!ks.length) return '';
+  return ks.map(function (p) { return p.replace(CFG_DIR, '~') + ': ' + writeFails[p]; }).join(' | ');
 }
 async function ensureDir(p) { try { await Tools.Files.mkdir(p, true); } catch (e) { } }
 
@@ -180,12 +190,22 @@ async function migrateLegacy() {
   try { await Tools.Files.copy(LEGACY_DIR + '/sprites', CFG_DIR + '/sprites', true); done.push('sprites'); } catch (e) { }
   migrateInfo = 'migrated: ' + done.join(',');
 }
+// settings.json 读失败时不能当成「没有配置」再把默认值写回去（会盖掉用户的文件）：
+// 先记下状态，saveSettings() 遇到 read-error 直接拒绝写入
+const NOT_EXIST_RE = /not exist|no such file|enoent|不存在|not found/i;
+let settingsState = 'unloaded';        // loaded | absent | read-error: … | bad-json: …
+let settingsSaved = 'not yet';
 async function loadSettings() {
   await ensureDir(CFG_DIR);
   try { await migrateLegacy(); } catch (e) { migrateInfo = 'migrate error: ' + e; }
-  let user = {};
-  const raw = await readText(SETTINGS_PATH);
-  if (raw) { try { user = JSON.parse(raw); } catch (e) { user = {}; } }
+  let user = {}, raw = '', err = '';
+  try {
+    const r = await Tools.Files.read(SETTINGS_PATH);
+    raw = typeof r === 'string' ? r : (r && r.content) || '';
+  } catch (e) { err = String(e); }
+  if (err) settingsState = NOT_EXIST_RE.test(err) ? 'absent' : 'read-error: ' + err;
+  else if (!raw) settingsState = 'absent';
+  else { try { user = JSON.parse(raw); settingsState = 'loaded'; } catch (e) { user = {}; settingsState = 'bad-json: ' + e; } }
   settings = deepMerge(DEFAULTS, user);
   return settings;
 }
@@ -193,6 +213,7 @@ async function loadSettings() {
 const SPRITE_VER = '1.0.0';
 const SHIP_SPRITES = ["ai_charge", "ai_drag", "ai_error", "ai_happy", "ai_idle", "ai_land", "ai_look", "ai_read", "ai_search", "ai_sleep", "ai_talk", "ai_tap", "ai_tool", "ai_type", "ai_walk", "ai_wave", "ai_write", "neo_angry", "neo_bash", "neo_bash_err", "neo_bash_hack", "neo_bash_npm", "neo_bash_test", "neo_confused", "neo_dock", "neo_done", "neo_drop", "neo_edge", "neo_edge_angry", "neo_edge_bash", "neo_edge_confused", "neo_edge_done", "neo_edge_err", "neo_edge_happy", "neo_edge_idle", "neo_edge_listen", "neo_edge_look", "neo_edge_sad", "neo_edge_search", "neo_edge_shock", "neo_edge_shy", "neo_edge_sleep", "neo_edge_sleep_bubble", "neo_edge_sleep_cap", "neo_edge_think", "neo_edge_toast", "neo_edge_type", "neo_edge_type_kb", "neo_fling", "neo_happy", "neo_jelly_full", "neo_listen", "neo_paint", "neo_poke", "neo_sad", "neo_search", "neo_shock", "neo_shy", "neo_sleep_bubble", "neo_sleep_cap", "neo_sleep_jelly", "neo_spin", "neo_surf", "neo_toast", "neo_type", "neo_type_kb", "neo_write_print", "neo_write_toast"];
 let spriteInfo = '';
+let sprSrc = '', sprErr = '';   // sprSrc: fs | inline；sprErr: buildSpr() 为什么拿不到素材
 async function copyOver(src, dst) {
   try { const r = await Tools.Files.copy(src, dst); if (!(r && r.success === false)) return; } catch (e) { }
   try { await Tools.Files.deleteFile(dst); } catch (e) { }
@@ -208,16 +229,23 @@ async function ensureSprites(force) {
     catch (e) { fail.push(f); }
   }
   try {   // 合并而不是覆盖：保留用户自己加的素材配置
-    const ship = JSON.parse(await readText(await ToolPkg.readResource('spr_json', 'sprites.json', true))) || {};
+    let shipRaw = '';
+    try { shipRaw = await readText(await ToolPkg.readResource('spr_json', 'sprites.json', true)); } catch (e) { }
+    const ship = shipRaw ? (JSON.parse(shipRaw) || {}) : {};
     let cur = {}; try { cur = JSON.parse(await readText(dir + '/sprites.json')) || {}; } catch (e) { cur = {}; }
     for (const k in ship) cur[k] = ship[k];
     await writeText(dir + '/sprites.json', JSON.stringify(cur, null, 1));
   } catch (e) { fail.push('sprites.json'); }
   if (!fail.length) await writeText(dir + '/.pkgver', SPRITE_VER);
   spriteInfo = 'copied ' + n + '/' + SHIP_SPRITES.length + (fail.length ? ' fail: ' + fail.join(',') : '');
+  // 「释放动作做过」不等于「素材可用」：没落盘就说清楚现在吃的是内联素材
+  if (fail.length || writeFails[dir + '/sprites.json'] || writeFails[dir + '/.pkgver']) spriteInfo += ' | 未落盘，改用内联素材';
 }
 async function saveSettings() {
-  await writeText(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+  if (settingsState.indexOf('read-error') === 0) { settingsSaved = 'blocked (' + settingsState + ')'; return false; }
+  const ok = await writeText(SETTINGS_PATH, JSON.stringify(settings, null, 2));
+  settingsSaved = ok ? 'ok' : 'fail: ' + (writeFails[SETTINGS_PATH] || 'unknown');
+  return ok;
 }
 
 // ==================== 宿主 ====================
@@ -1336,7 +1364,9 @@ reg('status', async function () {
     native: hostReady ? nativeState() : null, busy: busy,
     speaking: speech.current, queue: speech.queue.length,
     chat: settings.chat, lastReplyAt: lastReply.at, lastEvent: lastEvent,
-    work: curWork, watch: watchInfo, link: linkInfo, battery: batteryInfo, sprites: spriteInfo, migrate: migrateInfo, runtimeHook: watchInfo.events > 0 ? 'receiving' : 'no_events_yet'
+    work: curWork, watch: watchInfo, link: linkInfo, battery: batteryInfo, sprites: spriteInfo, migrate: migrateInfo, runtimeHook: watchInfo.events > 0 ? 'receiving' : 'no_events_yet',
+    sprReady: sprSrc ? !sprErr : null, sprSrc: sprSrc, sprErr: sprErr,
+    settingsState: settingsState, settingsSaved: settingsSaved, writeErr: writeFailsStr()
   };
 });
 reg('get_config', async function () { return { ok: true, settings: settings }; });
