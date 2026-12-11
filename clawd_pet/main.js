@@ -951,6 +951,31 @@ async function ensureChatId() {
   return id;
 }
 
+// Operit 的 sendMessage 走内部的 send_message_to_ai，依赖聊天服务（FloatingChatService）。
+// 桌宠从覆盖层发消息、Operit 不在前台时该服务常常没起，引擎会抛
+// "Service not connected"。api_version >= 1.0.1 可用 Tools.Chat.call，先拉起服务再重试一次。
+const SERVICE_ERR_RE = /service\s*not\s*connected/i;
+let chatServiceState = 'not tried';
+let chatFail = '';
+async function startChatService() {
+  try {
+    if (!Tools.Chat || typeof Tools.Chat.call !== 'function') {
+      chatServiceState = 'unsupported: no Tools.Chat.call';
+      return false;
+    }
+    await Tools.Chat.call('start_chat_service', { timeout_ms: 30000 });
+    chatServiceState = 'started';
+    return true;
+  } catch (e) {
+    chatServiceState = 'start failed: ' + String((e && e.message) || e).slice(0, 120);
+    return false;
+  }
+}
+function chatSendOptions(c) {
+  return { persist_turn: true, notify_reply: !!c.notifyReply, hide_user_message: !!c.hideUserMessage,
+           disable_warning: true, timeout_ms: c.timeoutMs | 0 };
+}
+
 async function sendToChat(text) {
   if (busy) { sayText('等我说完这句…'); return { ok: false, error: 'busy' }; }
   busy = true;
@@ -961,11 +986,15 @@ async function sendToChat(text) {
   try {
     const chatId = await ensureChatId();
     const c = settings.chat;
-    const res = await Tools.Chat.sendMessage(
-      text, chatId, c.roleCardId || undefined, c.senderName || undefined,
-      { persist_turn: true, notify_reply: !!c.notifyReply, hide_user_message: !!c.hideUserMessage,
-        disable_warning: true, timeout_ms: c.timeoutMs | 0 }
-    );
+    let res;
+    try {
+      res = await Tools.Chat.sendMessage(text, chatId, c.roleCardId || undefined, c.senderName || undefined, chatSendOptions(c));
+    } catch (e) {
+      // 聊天服务没连上：拉起服务后重试一次（其他错误照常抛出）
+      if (!SERVICE_ERR_RE.test(String((e && e.message) || e)) || !(await startChatService())) throw e;
+      res = await Tools.Chat.sendMessage(text, chatId, c.roleCardId || undefined, c.senderName || undefined, chatSendOptions(c));
+    }
+    chatServiceState = 'connected';
     const raw = (res && res.aiResponse) || '';
     const clean = cleanReply(raw);
     const segs = splitSegments(clean || '（Clawd 收到了，但回复里没有可以说的文字）');
@@ -982,9 +1011,10 @@ async function sendToChat(text) {
   } catch (e) {
     busy = false;
     setWork(null);
+    chatFail = String((e && e.message) || e).slice(0, 200);
     petPlay('error', 3000);
-    sayText('呜，没发出去：' + String(e && e.message || e).slice(0, 60));
-    return { ok: false, error: String(e) };
+    sayText(SERVICE_ERR_RE.test(chatFail) ? '连不上 Operit 的聊天服务，把 Operit 切到前台再试一次' : ('呜，没发出去：' + chatFail.slice(0, 60)));
+    return { ok: false, error: chatFail };
   }
 }
 
@@ -1332,7 +1362,9 @@ reg('status', async function () {
     native: hostReady ? nativeState() : null, busy: busy,
     speaking: speech.current, queue: speech.queue.length,
     chat: settings.chat, lastReplyAt: lastReply.at, lastEvent: lastEvent,
-    work: curWork, watch: watchInfo, link: linkInfo, battery: batteryInfo, sprites: spriteInfo, migrate: migrateInfo, runtimeHook: watchInfo.events > 0 ? 'receiving' : 'no_events_yet'
+    work: curWork, watch: watchInfo, link: linkInfo, battery: batteryInfo, sprites: spriteInfo, migrate: migrateInfo, runtimeHook: watchInfo.events > 0 ? 'receiving' : 'no_events_yet',
+    chatService: chatServiceState, chatFail: chatFail,
+    chatApi: Tools.Chat ? Object.keys(Tools.Chat).join(',') : '(no Tools.Chat)'
   };
 });
 reg('get_config', async function () { return { ok: true, settings: settings }; });
